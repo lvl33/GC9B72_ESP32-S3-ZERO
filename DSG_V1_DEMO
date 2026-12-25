@@ -1,0 +1,143 @@
+#include <Arduino_GFX_Library.h>
+#include <Arduino_GC9B72.h>
+#include <BLEDevice.h>
+
+#define TFT_BL   7
+#define TFT_CS   8
+#define TFT_DC   9
+#define TFT_RST  10
+#define TFT_MOSI 11
+#define TFT_SCLK 12
+
+Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCLK, TFT_MOSI, GFX_NOT_DEFINED);
+Arduino_GFX *gfx = new Arduino_GC9B72(bus, TFT_RST, 0, false, 360, 360);
+Arduino_Canvas *canvas = new Arduino_Canvas(360, 360, gfx);
+
+static BLEUUID srvUUID((uint16_t)0x18F0);
+static BLEUUID rxUUID((uint16_t)0x2AF0);
+static BLEUUID txUUID((uint16_t)0x2AF1);
+
+BLEAdvertisedDevice* targetDev = nullptr;
+BLERemoteCharacteristic* pTx = nullptr;
+bool doConnect = false, connected = false, demoMode = true;
+String rxBuf = "", gearStr = "1", modeStr = "D", statusStr = "BLE: HLADAM";
+int rpmVal = 1200;
+void parseCan(String s) {
+  s.trim(); s.replace(" ", "");
+  if (s.startsWith("280") && s.length() >= 11) {
+    int b2 = strtol(s.substring(7, 9).c_str(), NULL, 16);
+    int b3 = strtol(s.substring(9, 11).c_str(), NULL, 16);
+    rpmVal = ((b3 * 256) + b2) / 4;
+  } else if (s.startsWith("540") && s.length() >= 11) {
+    int b1 = strtol(s.substring(5, 7).c_str(), NULL, 16);
+    int b3 = strtol(s.substring(9, 11).c_str(), NULL, 16);
+    int g = b3 & 0x0F, m = (b1 >> 4) & 0x0F;
+    modeStr = (m == 6) ? "S" : (m == 7 ? "M" : "D");
+    if (g >= 1 && g <= 6) gearStr = String(g);
+    else if (g == 7) { gearStr = "R"; modeStr = "R"; }
+    else if (g == 8) { gearStr = "P"; modeStr = "P"; }
+    else if (g == 9) { gearStr = "N"; modeStr = "N"; }
+  }
+}
+
+void sendCmd(String c) {
+  if (connected && pTx) { c += "\r"; pTx->writeValue((uint8_t*)c.c_str(), c.length(), false); }
+}
+
+class ClientCb : public BLEClientCallbacks {
+  void onConnect(BLEClient* c) {}
+  void onDisconnect(BLEClient* c) { connected = false; demoMode = true; statusStr = "ODPOJENE (DEMO)"; }
+};
+class ScanCb : public BLEAdvertisedDeviceCallbacks {
+  void onResult(BLEAdvertisedDevice d) {
+    if (d.isAdvertisingService(srvUUID) || String(d.getName().c_str()).indexOf("Vgate") >= 0) {
+      BLEDevice::getScan()->stop(); targetDev = new BLEAdvertisedDevice(d); doConnect = true;
+    }
+  }
+};
+void notifyCb(BLERemoteCharacteristic* c, uint8_t* d, size_t len, bool n) {
+  for (size_t i = 0; i < len; i++) {
+    char ch = (char)d[i];
+    if (ch == '\r' || ch == '\n' || ch == '>') {
+      if (rxBuf.length() > 0) { parseCan(rxBuf); rxBuf = ""; }
+    } else rxBuf += ch;
+  }
+}
+
+void connectObd() {
+  statusStr = "PRIPAJAM...";
+  BLEClient* cl = BLEDevice::createClient();
+  cl->setClientCallbacks(new ClientCb());
+  if (!cl->connect(targetDev)) { statusStr = "CHYBA BLE (DEMO)"; return; }
+  BLERemoteService* srv = cl->getService(srvUUID);
+  if (!srv) { cl->disconnect(); return; }
+  BLERemoteCharacteristic* pRx = srv->getCharacteristic(rxUUID);
+  pTx = srv->getCharacteristic(txUUID);
+  if (!pRx || !pTx) { cl->disconnect(); return; }
+  if (pRx->canNotify()) pRx->registerForNotify(notifyCb);
+  connected = true; demoMode = false; statusStr = "BLE: ONLINE";
+  const char* initCmds[] = {"ATZ", "ATE0", "ATL0", "ATS0", "ATH1", "ATSP6", "ATCAF0", "ATCF200", "ATCM03F", "ATMA"};
+  for (int i = 0; i < 10; i++) { sendCmd(initCmds[i]); delay(150); }
+}
+void drawHud() {
+  canvas->fillScreen(RGB565_BLACK);
+  int ang = map(constrain(rpmVal, 0, 7000), 0, 7000, 135, 405);
+  canvas->fillArc(180, 180, 174, 152, 135, 405, 0x2104);
+  if (ang > 135) {
+    canvas->fillArc(180, 180, 174, 152, 135, min(ang, 350), 0xFB20);
+    if (ang > 350) canvas->fillArc(180, 180, 174, 152, 350, ang, RGB565_RED);
+  }
+  int16_t x1, y1; uint16_t w, h;
+  canvas->setTextSize(2); canvas->setTextColor(RGB565_LIGHTGREY);
+  canvas->getTextBounds(statusStr, 0, 0, &x1, &y1, &w, &h);
+  canvas->setCursor((360 - w) / 2, 58); canvas->print(statusStr);
+
+  canvas->setTextSize(14); canvas->setTextColor(RGB565_WHITE);
+  canvas->getTextBounds(gearStr, 0, 0, &x1, &y1, &w, &h);
+  canvas->setCursor((360 - w) / 2, (360 - h) / 2 - 10); canvas->print(gearStr);
+
+  uint16_t mCol = (modeStr == "S") ? RGB565_RED : (modeStr == "M" ? RGB565_CYAN : RGB565_WHITE);
+  canvas->drawRoundRect(152, 275, 56, 44, 8, mCol);
+  canvas->setTextSize(4); canvas->setTextColor(mCol);
+  canvas->getTextBounds(modeStr, 0, 0, &x1, &y1, &w, &h);
+  canvas->setCursor((360 - w) / 2, 283); canvas->print(modeStr);
+  canvas->flush();
+}
+unsigned long tFrame = 0, tScan = 0;
+int gDemo = 1;
+
+void setup() {
+  pinMode(TFT_BL, OUTPUT); digitalWrite(TFT_BL, HIGH);
+  if (!canvas->begin(20000000)) while (1);
+  BLEDevice::init("ESP32-DSG-HUD");
+  BLEScan* sc = BLEDevice::getScan();
+  sc->setAdvertisedDeviceCallbacks(new ScanCb());
+  sc->setActiveScan(true);
+  sc->start(2, nullptr, false); // Neblokujúce skenovanie na pozadí
+}
+
+void loop() {
+  if (doConnect) { doConnect = false; connectObd(); }
+
+  // Pravidelné neblokujúce skenovanie každých 10 s, ak nie je pripojené
+  if (!connected && millis() - tScan > 10000) {
+    tScan = millis();
+    statusStr = "BLE: HLADAM (DEMO)";
+    BLEDevice::getScan()->start(2, nullptr, false);
+  }
+
+  // Plynulé vykresľovanie (cca 33 FPS) a simulácia DSG 1 -> 6
+  if (millis() - tFrame >= 30) {
+    tFrame = millis();
+    if (demoMode) {
+      rpmVal += 110;
+      if (rpmVal > 6400) {
+        rpmVal = 2500;
+        gDemo = (gDemo % 6) + 1;
+        gearStr = String(gDemo);
+        if (gDemo == 1) modeStr = (modeStr == "D") ? "S" : (modeStr == "S" ? "M" : "D");
+      }
+    }
+    drawHud();
+  }
+}
